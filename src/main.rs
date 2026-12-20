@@ -583,6 +583,151 @@ fn install_sigint() {
     }
 }
 
+use std::os::raw::{c_int, c_short, c_uchar, c_uint, c_ulong};
+
+const STDIN_FD: c_int = 0;
+const TCSANOW: c_int = 0;
+const ICANON: c_uint = 0o000_002;
+const ECHO: c_uint = 0o000_010;
+const POLLIN: c_short = 0x0001;
+const POLLERR: c_short = 0x0008;
+const POLLHUP: c_short = 0x0010;
+const POLLNVAL: c_short = 0x0020;
+
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Termios {
+    c_iflag: c_uint,
+    c_oflag: c_uint,
+    c_cflag: c_uint,
+    c_lflag: c_uint,
+    c_line: c_uchar,
+    c_cc: [c_uchar; 32],
+    c_ispeed: c_uint,
+    c_ospeed: c_uint,
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: c_short,
+    revents: c_short,
+}
+
+extern "C" {
+    fn isatty(fd: c_int) -> c_int;
+    fn tcgetattr(fd: c_int, termios_p: *mut Termios) -> c_int;
+    fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const Termios) -> c_int;
+    fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut u8, count: usize) -> isize;
+}
+
+struct TerminalGuard {
+    orig: Option<Termios>,
+}
+
+impl TerminalGuard {
+    fn enter(raw_input: bool) -> Self {
+        let orig = if raw_input {
+            unsafe {
+                if isatty(STDIN_FD) == 1 {
+                    let mut term: Termios = std::mem::zeroed();
+                    if tcgetattr(STDIN_FD, &mut term) == 0 {
+                        let saved = term;
+                        // Disable canonical buffering and echo so Return exits immediately
+                        // without pushing a blank line. Keep ISIG enabled so Ctrl+C still works.
+                        term.c_lflag &= !(ICANON | ECHO);
+                        term.c_cc[5] = 0; // VTIME
+                        term.c_cc[6] = 0; // VMIN
+                        if tcsetattr(STDIN_FD, TCSANOW, &term) == 0 {
+                            Some(saved)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Self { orig }
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if let Some(orig) = self.orig.take() {
+            unsafe {
+                tcsetattr(STDIN_FD, TCSANOW, &orig);
+            }
+        }
+        // show cursor
+        print!("\x1b[?25h");
+        let _ = io::stdout().flush();
+    }
+}
+
+fn wait_for_enter_or_delay(delay: Duration, stdin_open: &mut bool) -> bool {
+    let deadline = Instant::now() + delay;
+    loop {
+        if !RUNNING.load(Ordering::Relaxed) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let remaining = deadline - now;
+        if !*stdin_open {
+            thread::sleep(remaining);
+            return !RUNNING.load(Ordering::Relaxed);
+        }
+        let timeout_ms = remaining.as_millis().clamp(1, c_int::MAX as u128) as c_int;
+        let mut pfd = PollFd {
+            fd: STDIN_FD,
+            events: POLLIN,
+            revents: 0,
+        };
+        let ret = unsafe { poll(&mut pfd, 1, timeout_ms) };
+        if ret < 0 {
+            if !RUNNING.load(Ordering::Relaxed) {
+                return true;
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                *stdin_open = false;
+            }
+            continue;
+        }
+        if ret == 0 {
+            return false;
+        }
+        if pfd.revents & POLLIN != 0 {
+            let mut buf = [0u8; 64];
+            let n = unsafe { read(STDIN_FD, buf.as_mut_ptr(), buf.len()) };
+            if n > 0 {
+                if buf[..n as usize].iter().any(|&b| b == b'\r' || b == b'\n') {
+                    RUNNING.store(false, Ordering::Relaxed);
+                    return true;
+                }
+            } else if n == 0 {
+                *stdin_open = false;
+            } else {
+                let kind = io::Error::last_os_error().kind();
+                if kind != io::ErrorKind::Interrupted && kind != io::ErrorKind::WouldBlock {
+                    *stdin_open = false;
+                }
+            }
+        } else if pfd.revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+            *stdin_open = false;
+        }
+    }
+}
+
 
 fn print_help() {
     println!("nfetch - fastfetch-like info with a spinning 3D logo (from STL)");
@@ -603,6 +748,7 @@ fn print_help() {
     println!("  --color <name>    Color: cyan, blue, red, green, white, yellow, magenta");
     println!();
     println!("Notes:");
+    println!("  - Press Return/Enter (or Ctrl+C) to exit while animating.");
     println!("  - Info is taken from `fastfetch --logo none --pipe false` when available.");
     println!("  - The bundled nixos_logo.stl is embedded in the binary.");
 }
@@ -673,6 +819,7 @@ fn main() {
 
     let mut stdout = io::stdout();
     install_sigint();
+    let _term_guard = TerminalGuard::enter(!once);
     // hide cursor
     print!("\x1b[?25l");
     let _ = stdout.flush();
@@ -681,6 +828,7 @@ fn main() {
     let mut frame: usize = 0;
     let frame_delay = Duration::from_millis(80);
     let total_h = logo_h.max(info.len());
+    let mut stdin_open = true;
 
     loop {
         if !RUNNING.load(Ordering::Relaxed) { break; }
@@ -745,10 +893,7 @@ fn main() {
         let _ = stdout.flush();
         frame += 1;
         if once { break; }
-        thread::sleep(frame_delay);
+        if wait_for_enter_or_delay(frame_delay, &mut stdin_open) { break; }
     }
-
-    // show cursor
-    print!("\x1b[?25h");
-    let _ = stdout.flush();
 }
+

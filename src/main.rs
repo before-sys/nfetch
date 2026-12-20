@@ -1,0 +1,754 @@
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug)]
+struct V3 {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+impl V3 {
+    fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+    fn sub(self, o: V3) -> V3 {
+        V3::new(self.x - o.x, self.y - o.y, self.z - o.z)
+    }
+    fn add(self, o: V3) -> V3 {
+        V3::new(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+    fn scale(self, s: f32) -> V3 {
+        V3::new(self.x * s, self.y * s, self.z * s)
+    }
+    fn dot(self, o: V3) -> f32 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+    fn cross(self, o: V3) -> V3 {
+        V3::new(
+            self.y * o.z - self.z * o.y,
+            self.z * o.x - self.x * o.z,
+            self.x * o.y - self.y * o.x,
+        )
+    }
+    fn len(self) -> f32 {
+        self.dot(self).sqrt()
+    }
+    fn norm(self) -> V3 {
+        let l = self.len();
+        if l < 1e-8 {
+            V3::new(0.0, 0.0, 0.0)
+        } else {
+            self.scale(1.0 / l)
+        }
+    }
+    fn rot_x(self, a: f32) -> V3 {
+        let (s, c) = a.sin_cos();
+        V3::new(self.x, self.y * c - self.z * s, self.y * s + self.z * c)
+    }
+    fn rot_y(self, a: f32) -> V3 {
+        let (s, c) = a.sin_cos();
+        V3::new(self.x * c + self.z * s, self.y, -self.x * s + self.z * c)
+    }
+    fn rot_z(self, a: f32) -> V3 {
+        let (s, c) = a.sin_cos();
+        V3::new(self.x * c - self.y * s, self.x * s + self.y * c, self.z)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Tri {
+    n: V3,
+    v: [V3; 3],
+    color: u8, // 0 = light cyan, 1 = blue
+}
+
+fn read_f32_le(buf: &[u8], off: usize) -> f32 {
+    let b = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]];
+    f32::from_le_bytes(b)
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    let b = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]];
+    u32::from_le_bytes(b)
+}
+
+fn model_bounds(tris: &[Tri]) -> (V3,V3) {
+    let mut min = V3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+    let mut max = V3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for t in tris {
+        for v in &t.v {
+            min.x = min.x.min(v.x); min.y = min.y.min(v.y); min.z = min.z.min(v.z);
+            max.x = max.x.max(v.x); max.y = max.y.max(v.y); max.z = max.z.max(v.z);
+        }
+    }
+    (min,max)
+}
+
+fn auto_orient(tris: &mut [Tri]) {
+    let (min,max) = model_bounds(tris);
+    let sx = (max.x-min.x).abs();
+    let sy = (max.y-min.y).abs();
+    let sz = (max.z-min.z).abs();
+    // If model is "flat" (thin on Z), stand it up so it doesn't look lying down.
+    if sz < sx * 0.6 && sz < sy * 0.6 {
+        for t in tris.iter_mut() {
+            for v in t.v.iter_mut() { *v = v.rot_x(-std::f32::consts::FRAC_PI_2); }
+            t.n = t.n.rot_x(-std::f32::consts::FRAC_PI_2);
+        }
+    }
+}
+
+fn load_stl_from_bytes(buf: &[u8], twotone: bool) -> io::Result<Vec<Tri>> {
+    if buf.len() < 84 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "stl too small"));
+    }
+    let n = read_u32_le(buf, 80) as usize;
+    let expected = 84 + n * 50;
+    if buf.len() < expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("stl size mismatch: expected {expected}, got {}", buf.len()),
+        ));
+    }
+    let mut tris = Vec::with_capacity(n);
+    for i in 0..n {
+        let off = 84 + i * 50;
+        let normal = V3::new(
+            read_f32_le(buf, off),
+            read_f32_le(buf, off + 4),
+            read_f32_le(buf, off + 8),
+        );
+        let mut v = [V3::new(0.0, 0.0, 0.0); 3];
+        for j in 0..3 {
+            let vo = off + 12 + j * 12;
+            v[j] = V3::new(
+                read_f32_le(buf, vo),
+                read_f32_le(buf, vo + 4),
+                read_f32_le(buf, vo + 8),
+            );
+        }
+        let nrm = v[1].sub(v[0]).cross(v[2].sub(v[0])).norm();
+        let nrm = if nrm.len() < 1e-6 { normal.norm() } else { nrm };
+        // Assign two NixOS-ish colors by model orientation.
+        // Split into alternating sectors to mimic the two-tone NixOS mark.
+        let cx = (v[0].x + v[1].x + v[2].x) / 3.0;
+        let cy = (v[0].y + v[1].y + v[2].y) / 3.0;
+        let ang = cy.atan2(cx); // -pi..pi
+        let sector = ((ang + std::f32::consts::PI) / (std::f32::consts::PI / 3.0)).floor() as i32;
+        let color = if twotone && sector.rem_euclid(2) == 0 { 0 } else { 1 };
+        tris.push(Tri { n: nrm, v, color });
+    }
+    auto_orient(&mut tris);
+    Ok(normalize_tris(tris))
+}
+
+fn load_stl(path: &str, twotone: bool) -> io::Result<Vec<Tri>> {
+    let mut f = File::open(path)?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    load_stl_from_bytes(&buf, twotone)
+}
+
+fn normalize_tris(tris: Vec<Tri>) -> Vec<Tri> {
+    let mut min = V3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+    let mut max = V3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for t in &tris {
+        for v in &t.v {
+            min.x = min.x.min(v.x);
+            min.y = min.y.min(v.y);
+            min.z = min.z.min(v.z);
+            max.x = max.x.max(v.x);
+            max.y = max.y.max(v.y);
+            max.z = max.z.max(v.z);
+        }
+    }
+    let center = V3::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5, (min.z + max.z) * 0.5);
+    let size = (max.x - min.x).max(max.y - min.y).max(max.z - min.z).max(1e-6);
+    let mut out = Vec::with_capacity(tris.len());
+    for t in &tris {
+        let mut v = [V3::new(0.0, 0.0, 0.0); 3];
+        for i in 0..3 {
+            v[i] = t.v[i].sub(center).scale(2.0 / size);
+        }
+        let nrm = v[1].sub(v[0]).cross(v[2].sub(v[0])).norm();
+        out.push(Tri { n: nrm, v, color: t.color });
+    }
+    out
+}
+
+
+struct Canvas {
+    w: usize,
+    h: usize,
+    z: Vec<f32>,
+    c: Vec<char>,
+    color: Vec<u8>,
+}
+
+impl Canvas {
+    fn new(w: usize, h: usize) -> Self {
+        Self {
+            w,
+            h,
+            z: vec![f32::NEG_INFINITY; w * h],
+            c: vec![' '; w * h],
+            color: vec![0; w * h],
+        }
+    }
+    fn clear(&mut self) {
+        self.z.fill(f32::NEG_INFINITY);
+        self.c.fill(' ');
+        self.color.fill(0);
+    }
+    fn set(&mut self, x: i32, y: i32, z: f32, ch: char, color: u8) {
+        if x < 0 || y < 0 {
+            return;
+        }
+        let (x, y) = (x as usize, y as usize);
+        if x >= self.w || y >= self.h {
+            return;
+        }
+        let idx = y * self.w + x;
+        if z > self.z[idx] {
+            self.z[idx] = z;
+            self.c[idx] = ch;
+            self.color[idx] = color;
+        }
+    }
+}
+
+fn edge(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+    (c.0 - a.0) * (b.1 - a.1) - (c.1 - a.1) * (b.0 - a.0)
+}
+
+fn shade_char(intensity: f32) -> char {
+    // palette from dark to bright; works well on dark terminals
+    const PALETTE: &[char] = &['.', ':', '-', '=', '+', '*', '#', '%', '@'];
+    let i = (intensity.clamp(0.0, 1.0) * ((PALETTE.len() - 1) as f32)).round() as usize;
+    PALETTE[i]
+}
+
+fn render(tris: &[Tri], angle: f32, w: usize, h: usize, axis: char, base_rx: f32, base_ry: f32, base_rz: f32, mono: bool, forced_color: Option<(u8,u8,u8)>) -> Canvas {
+    let mut canvas = Canvas::new(w, h);
+    let light = V3::new(-0.45, 0.35, 0.85).norm();
+    let ambient = 0.22f32;
+
+    // Rotate all vertices first (no tilt), then auto-fit to canvas so the whole logo
+    // (including top/bottom tips) is visible.
+    let mut rotated: Vec<[V3; 3]> = Vec::with_capacity(tris.len());
+    let mut minx = f32::INFINITY;
+    let mut maxx = f32::NEG_INFINITY;
+    let mut miny = f32::INFINITY;
+    let mut maxy = f32::NEG_INFINITY;
+    for t in tris {
+        let mut rv = [V3::new(0.0, 0.0, 0.0); 3];
+        for i in 0..3 {
+            let mut v = t.v[i].rot_x(base_rx).rot_y(base_ry).rot_z(base_rz);
+            v = match axis {
+                'x' | 'X' => v.rot_x(angle),
+                _ => v.rot_y(angle), // default: horizontal spin
+            };
+            rv[i] = v;
+            minx = minx.min(rv[i].x);
+            maxx = maxx.max(rv[i].x);
+            miny = miny.min(rv[i].y);
+            maxy = maxy.max(rv[i].y);
+        }
+        rotated.push(rv);
+    }
+
+    let spanx = (maxx - minx).max(1e-6);
+    let spany = (maxy - miny).max(1e-6);
+    // Terminal char aspect: ~2x taller than wide. Keep proportions by using one scale.
+    let usable_w = (w as f32 - 2.0).max(1.0);
+    let usable_h = (h as f32 - 2.0).max(1.0);
+    let mut sx = usable_w / spanx;
+    let mut sy = usable_h / spany;
+    // enforce character aspect (1 cell ~ 1 wide x 2 tall)
+    let scale = sx.min(sy * 2.0);
+    sx = scale;
+    sy = scale * 0.5;
+
+    let cx = (w as f32) * 0.5;
+    let cy = (h as f32) * 0.5;
+    let midx = (minx + maxx) * 0.5;
+    let midy = (miny + maxy) * 0.5;
+
+    for (ti, t) in tris.iter().enumerate() {
+        let rv = rotated[ti];
+        let n = rv[1].sub(rv[0]).cross(rv[2].sub(rv[0])).norm();
+        let view = V3::new(0.0, 0.0, 1.0);
+        let facing = n.dot(view);
+        let mut intensity = ambient + (1.0 - ambient) * n.dot(light).max(0.0);
+        if facing < 0.0 {
+            intensity = ambient * 0.55 + (1.0 - ambient) * 0.20 * n.scale(-1.0).dot(light).max(0.0);
+        }
+        let ch = shade_char(intensity);
+
+        let mut p2 = [(0.0f32, 0.0f32); 3];
+        let mut zvals = [0.0f32; 3];
+        for i in 0..3 {
+            p2[i] = (cx + (rv[i].x - midx) * sx, cy - (rv[i].y - midy) * sy);
+            zvals[i] = rv[i].z;
+        }
+
+        let min_x = p2[0].0.min(p2[1].0).min(p2[2].0).floor() as i32;
+        let max_x = p2[0].0.max(p2[1].0).max(p2[2].0).ceil() as i32;
+        let min_y = p2[0].1.min(p2[1].1).min(p2[2].1).floor() as i32;
+        let max_y = p2[0].1.max(p2[1].1).max(p2[2].1).ceil() as i32;
+        let area = edge(p2[0], p2[1], p2[2]);
+        if area.abs() < 1e-4 {
+            continue;
+        }
+        for y in min_y.max(0)..=max_y.min((h as i32) - 1) {
+            for x in min_x.max(0)..=max_x.min((w as i32) - 1) {
+                let p = (x as f32 + 0.5, y as f32 + 0.5);
+                let w0 = edge(p2[1], p2[2], p);
+                let w1 = edge(p2[2], p2[0], p);
+                let w2 = edge(p2[0], p2[1], p);
+                if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 && area > 0.0)
+                    || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0 && area < 0.0)
+                {
+                    let inv = 1.0 / area;
+                    let l0 = w0 * inv;
+                    let l1 = w1 * inv;
+                    let l2 = w2 * inv;
+                    let z = l0 * zvals[0] + l1 * zvals[1] + l2 * zvals[2];
+                    canvas.set(x, y, z, ch, t.color);
+                }
+            }
+        }
+    }
+    canvas
+}
+
+fn gather_info() -> Vec<String> {
+    // Prefer fastfetch output from the system (as requested), so fields match the user's setup.
+    if let Ok(out) = Command::new("fastfetch")
+        .args(["--logo", "none", "--pipe", "false"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).to_string();
+            let mut lines: Vec<String> = s.lines().map(|l| l.to_string()).collect();
+            while lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+                lines.pop();
+            }
+            if !lines.is_empty() {
+                return lines;
+            }
+        }
+    }
+    gather_info_fallback()
+}
+
+fn gather_info_fallback() -> Vec<String> {
+    // Fallback if fastfetch is not available.
+    let mut lines: Vec<String> = Vec::new();
+
+    let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+    let host = hostname().unwrap_or_else(|| "unknown".into());
+    lines.push(format!("\x1b[1;36m{}@{}\x1b[0m", user, host));
+    lines.push("-".repeat(user.len() + 1 + host.len()));
+
+    if let Some(os) = os_pretty_name() {
+        lines.push(kv("OS", &os));
+    }
+    if let Some(k) = kernel() {
+        lines.push(kv("Kernel", &k));
+    }
+    if let Some(u) = uptime() {
+        lines.push(kv("Uptime", &u));
+    }
+    if let Some(s) = shell() {
+        lines.push(kv("Shell", &s));
+    }
+    if let Some(cpu) = cpu_model() {
+        lines.push(kv("CPU", &cpu));
+    }
+    if let Some(mem) = memory() {
+        lines.push(kv("Memory", &mem));
+    }
+    if let Some(d) = disk_root() {
+        lines.push(kv("Disk (/)", &d));
+    }
+    if let Some(ip) = local_ip() {
+        lines.push(kv("Local IP", &ip));
+    }
+    lines
+}
+
+fn kv(k: &str, v: &str) -> String {
+    format!("\x1b[1;36m{}\x1b[0m: {}", k, v)
+}
+
+fn read_to_string(path: &str) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+fn hostname() -> Option<String> {
+    read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            Command::new("hostname")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn os_pretty_name() -> Option<String> {
+    let content = read_to_string("/etc/os-release")?;
+    for line in content.lines() {
+        if let Some(v) = line.strip_prefix("PRETTY_NAME=") {
+            let v = v.trim().trim_matches('"').to_string();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn kernel() -> Option<String> {
+    // /proc/sys/kernel/osrelease
+    read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| format!("Linux {}", s.trim()))
+        .filter(|s| s.len() > 6)
+}
+
+fn uptime() -> Option<String> {
+    let s = read_to_string("/proc/uptime")?;
+    let secs: f64 = s.split_whitespace().next()?.parse().ok()?;
+    let total = secs as u64;
+    let days = total / 86400;
+    let hours = (total % 86400) / 3600;
+    let mins = (total % 3600) / 60;
+    let mut parts = Vec::new();
+    if days > 0 {
+        parts.push(format!("{} day{}", days, if days == 1 { "" } else { "s" }));
+    }
+    if hours > 0 {
+        parts.push(format!("{} hour{}", hours, if hours == 1 { "" } else { "s" }));
+    }
+    if mins > 0 || parts.is_empty() {
+        parts.push(format!("{} min{}", mins, if mins == 1 { "" } else { "s" }));
+    }
+    Some(parts.join(", "))
+}
+
+fn shell() -> Option<String> {
+    let sh = std::env::var("SHELL").ok()?;
+    let name = sh.rsplit('/').next().unwrap_or(&sh);
+    // try to get version
+    let ver = Command::new(&sh)
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|out| {
+            // e.g. "GNU bash, version 5.3.20(1)-release ..."
+            let first = out.lines().next()?.to_string();
+            let v = first
+                .split_whitespace()
+                .find(|t| t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))?
+                .trim_matches(|c: char| !c.is_ascii_digit() && c != '.')
+                .to_string();
+            if v.is_empty() { None } else { Some(v) }
+        });
+    Some(match ver {
+        Some(v) => format!("{} {}", name, v),
+        None => name.to_string(),
+    })
+}
+
+fn cpu_model() -> Option<String> {
+    let content = read_to_string("/proc/cpuinfo")?;
+    let mut model = None;
+    let mut cores = 0usize;
+    for line in content.lines() {
+        if line.to_lowercase().starts_with("model name") {
+            cores += 1;
+            if model.is_none() {
+                model = line.split(':').nth(1).map(|s| s.trim().to_string());
+            }
+        }
+    }
+    let model = model?;
+    // clean up extra spaces
+    let model = model.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cores > 0 {
+        Some(format!("{} ({})", model, cores))
+    } else {
+        Some(model)
+    }
+}
+
+fn mem_kb(line: &str) -> Option<u64> {
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn memory() -> Option<String> {
+    let content = read_to_string("/proc/meminfo")?;
+    let mut total: Option<u64> = None;
+    let mut avail: Option<u64> = None;
+    for line in content.lines() {
+        if line.starts_with("MemTotal:") {
+            total = mem_kb(line);
+        } else if line.starts_with("MemAvailable:") {
+            avail = mem_kb(line);
+        }
+    }
+    let total = total?;
+    let avail = avail.unwrap_or(0);
+    let used = total.saturating_sub(avail);
+    let pct = if total > 0 { (used as f64 / total as f64 * 100.0).round() as u64 } else { 0 };
+    Some(format!("{} / {} ({}%)", fmt_gib(used), fmt_gib(total), pct))
+}
+
+fn fmt_gib(kb: u64) -> String {
+    let gib = kb as f64 / 1024.0 / 1024.0;
+    format!("{:.2} GiB", gib)
+}
+
+fn disk_root() -> Option<String> {
+    let out = Command::new("df").args(["-kP", "/"]).output().ok()?;
+    let s = String::from_utf8(out.stdout).ok()?;
+    let line = s.lines().nth(1)?;
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() < 6 { return None; }
+    let total: u64 = parts[1].parse().ok()?;
+    let used: u64 = parts[2].parse().ok()?;
+    let pct = parts[4].to_string();
+    let fs = parts.get(0).unwrap_or(&"").to_string();
+    // try to get fs type
+    let fstype = Command::new("findmnt").args(["-n", "-o", "FSTYPE", "/"]).output().ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let mut base = format!("{} / {} ({})", fmt_gib(used), fmt_gib(total), pct);
+    if let Some(t) = fstype { base.push_str(&format!(" - {}", t)); }
+    let _ = fs;
+    Some(base)
+}
+
+fn local_ip() -> Option<String> {
+    let out = Command::new("ip").args(["-4", "-o", "addr", "show", "scope", "global"]).output().ok()?;
+    let s = String::from_utf8(out.stdout).ok()?;
+    for line in s.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        // ... <ifname> ... inet <addr> ...
+        if let (Some(ifname), Some(addr_idx)) = (parts.get(1), parts.iter().position(|&p| p == "inet")) {
+            if let Some(addr) = parts.get(addr_idx + 1) {
+                if !addr.starts_with("127.") {
+                    return Some(format!("{} ({})", addr, ifname));
+                }
+            }
+        }
+    }
+    None
+}
+
+use std::sync::atomic::{AtomicBool, Ordering};
+static RUNNING: AtomicBool = AtomicBool::new(true);
+
+extern "C" fn handle_sigint(_: i32) {
+    RUNNING.store(false, Ordering::Relaxed);
+}
+
+fn install_sigint() {
+    unsafe {
+        // minimal sigaction for SIGINT
+        #[repr(C)]
+        struct SigAction {
+            sa_handler: usize,
+            sa_mask: [u64; 16],
+            sa_flags: i32,
+            sa_restorer: usize,
+        }
+        extern "C" {
+            fn sigaction(signum: i32, act: *const SigAction, oldact: *mut SigAction) -> i32;
+        }
+        let mut act: SigAction = std::mem::zeroed();
+        act.sa_handler = handle_sigint as *const () as usize;
+        act.sa_flags = 0;
+        sigaction(2, &act, std::ptr::null_mut()); // SIGINT = 2
+    }
+}
+
+
+fn print_help() {
+    println!("nfetch - fastfetch-like info with a spinning 3D logo (from STL)");
+    println!();
+    println!("Usage:");
+    println!("  nfetch [options] [path/to/logo.stl]");
+    println!();
+    println!("Options:");
+    println!("  -h, --help        Show this help");
+    println!("  --once, -1        Render a single frame and exit");
+    println!("  --frames <n>      Render n frames then exit");
+    println!("  --axis-x          Rotate around X axis (vertical tumbling)");
+    println!("  --axis-y          Rotate around Y axis (horizontal spin, default)");
+    println!("  --rx <deg>        Initial rotation around X (degrees)");
+    println!("  --ry <deg>        Initial rotation around Y (degrees)");
+    println!("  --rz <deg>        Initial rotation around Z (degrees)");
+    println!("  --mono            Single color (no NixOS two-tone split)");
+    println!("  --color <name>    Color: cyan, blue, red, green, white, yellow, magenta");
+    println!();
+    println!("Notes:");
+    println!("  - Info is taken from `fastfetch --logo none --pipe false` when available.");
+    println!("  - The bundled nixos_logo.stl is embedded in the binary.");
+}
+
+fn parse_f32_arg(args: &[String], name: &str) -> f32 {
+    args.iter().position(|a| a == name)
+        .and_then(|i| args.get(i+1))
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(0.0)
+}
+
+fn parse_color(name: &str) -> (u8,u8,u8) {
+    match name.to_lowercase().as_str() {
+        "red" => (235, 80, 70),
+        "green" => (120, 220, 120),
+        "white" => (235, 235, 235),
+        "yellow" => (255, 220, 80),
+        "magenta" => (255, 120, 220),
+        "blue" => (89, 160, 255),
+        "cyan" => (125, 228, 255),
+        "orange" => (255, 140, 60),
+        _ => (235, 80, 70),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return;
+    }
+    let once = args.iter().any(|a| a == "--once" || a == "-1");
+    let frames: Option<usize> = args.iter().position(|a| a == "--frames").and_then(|i| args.get(i+1)).and_then(|s| s.parse().ok());
+    let mut base_rx = parse_f32_arg(&args, "--rx").to_radians();
+    let base_ry = parse_f32_arg(&args, "--ry").to_radians();
+    let base_rz = parse_f32_arg(&args, "--rz").to_radians();
+    let mono_flag = args.iter().any(|a| a == "--mono");
+    let forced_color = args.iter().position(|a| a == "--color").and_then(|i| args.get(i+1)).map(|s| parse_color(s));
+
+    let mut mono = mono_flag;
+    // also allow override via path arg
+    let mut tris = if let Some(path) = args.iter().skip(1).find(|a| a.ends_with(".stl")) {
+        let is_nixos = path.to_lowercase().contains("nixos");
+        mono = mono_flag || !is_nixos; // external non-nixos models default to mono color
+        // Keep level by default; user can adjust with --rx/--ry/--rz.
+        match load_stl(path, is_nixos && !mono_flag) {
+            Ok(t) => t,
+            Err(e) => { eprintln!("Failed to load {path}: {e}"); std::process::exit(1); }
+        }
+    } else {
+        // Embed the STL so the binary works standalone.
+        static EMBEDDED: &[u8] = include_bytes!("../nixos_logo.stl");
+        load_stl_from_bytes(EMBEDDED, !mono_flag).unwrap_or_else(|e| {
+            eprintln!("Failed to load embedded STL: {e}");
+            std::process::exit(1);
+        })
+    };
+
+    // Default: horizontal spin (looks horizontal, not vertical tumbling).
+    // Use --axis-x for rotation around the X (horizontal) axis / vertical tumbling.
+    let axis = if args.iter().any(|a| a == "--axis-x") { 'x' } else { 'y' };
+
+    let info = gather_info();
+
+    // Logo canvas size chosen to match fastfetch proportions (~47 wide x 19 tall)
+    let logo_w: usize = 47;
+    let logo_h: usize = 19;
+
+    let mut stdout = io::stdout();
+    install_sigint();
+    // hide cursor
+    print!("\x1b[?25l");
+    let _ = stdout.flush();
+
+    let start = Instant::now();
+    let mut frame: usize = 0;
+    let frame_delay = Duration::from_millis(80);
+    let total_h = logo_h.max(info.len());
+
+    loop {
+        if !RUNNING.load(Ordering::Relaxed) { break; }
+        if let Some(n) = frames { if frame >= n { break; } }
+        let t = start.elapsed().as_secs_f32();
+        let angle = t * 1.8; // radians/sec
+        let canvas = render(&tris, angle, logo_w, logo_h, axis, base_rx, base_ry, base_rz, mono, forced_color);
+
+        let mut out = String::new();
+        // move cursor to top-left of block (except first frame)
+        if frame > 0 {
+            out.push_str(&format!("\x1b[{}A", total_h));
+        }
+        for i in 0..total_h {
+            // carriage return + clear line
+            out.push_str("\r\x1b[2K");
+            // logo column
+            if i < logo_h {
+                let row_start = i * logo_w;
+                let mut cur_color: u8 = 255;
+                for x in 0..logo_w {
+                    let ch = canvas.c[row_start + x];
+                    let col = canvas.color[row_start + x];
+                    if ch == ' ' {
+                        if cur_color != 255 {
+                            out.push_str("\x1b[0m");
+                            cur_color = 255;
+                        }
+                        out.push(' ');
+                    } else {
+                        if col != cur_color {
+                            // 0 = turquoise, 1 = light blue (truecolor, NixOS-like) by default.
+                            let (r,g,b) = if let Some((r,g,b)) = forced_color {
+                                (r,g,b)
+                            } else if mono {
+                                (235, 80, 70) // default mono red (good for FreeBSD)
+                            } else if col == 0 {
+                                (125, 228, 255)
+                            } else {
+                                (89, 160, 255)
+                            };
+                            out.push_str(&format!("\x1b[38;2;{};{};{}m", r, g, b));
+                            cur_color = col;
+                        }
+                        out.push(ch);
+                    }
+                }
+                if cur_color != 255 {
+                    out.push_str("\x1b[0m");
+                }
+            } else {
+                for _ in 0..logo_w { out.push(' '); }
+            }
+            out.push_str("   ");
+            // info column
+            if i < info.len() {
+                out.push_str(&info[i]);
+            }
+            out.push('\n');
+        }
+        print!("{}", out);
+        let _ = stdout.flush();
+        frame += 1;
+        if once { break; }
+        thread::sleep(frame_delay);
+    }
+
+    // show cursor
+    print!("\x1b[?25h");
+    let _ = stdout.flush();
+}

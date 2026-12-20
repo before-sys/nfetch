@@ -4,6 +4,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+// v3 math
 #[derive(Clone, Copy, Debug)]
 struct V3 {
     x: f32,
@@ -63,7 +64,7 @@ impl V3 {
 struct Tri {
     n: V3,
     v: [V3; 3],
-    color: u8, // 0 = light cyan, 1 = blue
+    color: u8, // 0 = cyan, 1 = blue
 }
 
 fn read_f32_le(buf: &[u8], off: usize) -> f32 {
@@ -93,7 +94,7 @@ fn auto_orient(tris: &mut [Tri]) {
     let sx = (max.x-min.x).abs();
     let sy = (max.y-min.y).abs();
     let sz = (max.z-min.z).abs();
-    // If model is "flat" (thin on Z), stand it up so it doesn't look lying down.
+    // flat model -> stand up
     if sz < sx * 0.6 && sz < sy * 0.6 {
         for t in tris.iter_mut() {
             for v in t.v.iter_mut() { *v = v.rot_x(-std::f32::consts::FRAC_PI_2); }
@@ -102,6 +103,7 @@ fn auto_orient(tris: &mut [Tri]) {
     }
 }
 
+// stl loader
 fn load_stl_from_bytes(buf: &[u8], twotone: bool) -> io::Result<Vec<Tri>> {
     if buf.len() < 84 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "stl too small"));
@@ -133,8 +135,7 @@ fn load_stl_from_bytes(buf: &[u8], twotone: bool) -> io::Result<Vec<Tri>> {
         }
         let nrm = v[1].sub(v[0]).cross(v[2].sub(v[0])).norm();
         let nrm = if nrm.len() < 1e-6 { normal.norm() } else { nrm };
-        // Assign two NixOS-ish colors by model orientation.
-        // Split into alternating sectors to mimic the two-tone NixOS mark.
+        // two-tone sectors
         let cx = (v[0].x + v[1].x + v[2].x) / 3.0;
         let cy = (v[0].y + v[1].y + v[2].y) / 3.0;
         let ang = cy.atan2(cx); // -pi..pi
@@ -181,6 +182,7 @@ fn normalize_tris(tris: Vec<Tri>) -> Vec<Tri> {
 }
 
 
+// canvas
 struct Canvas {
     w: usize,
     h: usize,
@@ -226,19 +228,19 @@ fn edge(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
 }
 
 fn shade_char(intensity: f32) -> char {
-    // palette from dark to bright; works well on dark terminals
+    // shade ramp
     const PALETTE: &[char] = &['.', ':', '-', '=', '+', '*', '#', '%', '@'];
     let i = (intensity.clamp(0.0, 1.0) * ((PALETTE.len() - 1) as f32)).round() as usize;
     PALETTE[i]
 }
 
+// raster
 fn render(tris: &[Tri], angle: f32, w: usize, h: usize, axis: char, base_rx: f32, base_ry: f32, base_rz: f32, mono: bool, forced_color: Option<(u8,u8,u8)>) -> Canvas {
     let mut canvas = Canvas::new(w, h);
     let light = V3::new(-0.45, 0.35, 0.85).norm();
     let ambient = 0.22f32;
 
-    // Rotate all vertices first (no tilt), then auto-fit to canvas so the whole logo
-    // (including top/bottom tips) is visible.
+    // rotate + fit
     let mut rotated: Vec<[V3; 3]> = Vec::with_capacity(tris.len());
     let mut minx = f32::INFINITY;
     let mut maxx = f32::NEG_INFINITY;
@@ -250,7 +252,7 @@ fn render(tris: &[Tri], angle: f32, w: usize, h: usize, axis: char, base_rx: f32
             let mut v = t.v[i].rot_x(base_rx).rot_y(base_ry).rot_z(base_rz);
             v = match axis {
                 'x' | 'X' => v.rot_x(angle),
-                _ => v.rot_y(angle), // default: horizontal spin
+                _ => v.rot_y(angle), // default: spin y
             };
             rv[i] = v;
             minx = minx.min(rv[i].x);
@@ -263,12 +265,11 @@ fn render(tris: &[Tri], angle: f32, w: usize, h: usize, axis: char, base_rx: f32
 
     let spanx = (maxx - minx).max(1e-6);
     let spany = (maxy - miny).max(1e-6);
-    // Terminal char aspect: ~2x taller than wide. Keep proportions by using one scale.
+    // cell aspect ~1:2
     let usable_w = (w as f32 - 2.0).max(1.0);
     let usable_h = (h as f32 - 2.0).max(1.0);
     let mut sx = usable_w / spanx;
     let mut sy = usable_h / spany;
-    // enforce character aspect (1 cell ~ 1 wide x 2 tall)
     let scale = sx.min(sy * 2.0);
     sx = scale;
     sy = scale * 0.5;
@@ -326,8 +327,9 @@ fn render(tris: &[Tri], angle: f32, w: usize, h: usize, axis: char, base_rx: f32
     canvas
 }
 
+// sysinfo
 fn gather_info() -> Vec<String> {
-    // Prefer fastfetch output from the system (as requested), so fields match the user's setup.
+    // use fastfetch if present
     if let Ok(out) = Command::new("fastfetch")
         .args(["--logo", "none", "--pipe", "false"])
         .output()
@@ -347,7 +349,7 @@ fn gather_info() -> Vec<String> {
 }
 
 fn gather_info_fallback() -> Vec<String> {
-    // Fallback if fastfetch is not available.
+    // fallback
     let mut lines: Vec<String> = Vec::new();
 
     let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
@@ -418,7 +420,6 @@ fn os_pretty_name() -> Option<String> {
 }
 
 fn kernel() -> Option<String> {
-    // /proc/sys/kernel/osrelease
     read_to_string("/proc/sys/kernel/osrelease")
         .map(|s| format!("Linux {}", s.trim()))
         .filter(|s| s.len() > 6)
@@ -447,14 +448,13 @@ fn uptime() -> Option<String> {
 fn shell() -> Option<String> {
     let sh = std::env::var("SHELL").ok()?;
     let name = sh.rsplit('/').next().unwrap_or(&sh);
-    // try to get version
     let ver = Command::new(&sh)
         .arg("--version")
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .and_then(|out| {
-            // e.g. "GNU bash, version 5.3.20(1)-release ..."
+            // first number = version
             let first = out.lines().next()?.to_string();
             let v = first
                 .split_whitespace()
@@ -482,7 +482,7 @@ fn cpu_model() -> Option<String> {
         }
     }
     let model = model?;
-    // clean up extra spaces
+    // collapse spaces
     let model = model.split_whitespace().collect::<Vec<_>>().join(" ");
     if cores > 0 {
         Some(format!("{} ({})", model, cores))
@@ -528,7 +528,7 @@ fn disk_root() -> Option<String> {
     let used: u64 = parts[2].parse().ok()?;
     let pct = parts[4].to_string();
     let fs = parts.get(0).unwrap_or(&"").to_string();
-    // try to get fs type
+    // fs type
     let fstype = Command::new("findmnt").args(["-n", "-o", "FSTYPE", "/"]).output().ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|v| v.trim().to_string())
@@ -544,7 +544,7 @@ fn local_ip() -> Option<String> {
     let s = String::from_utf8(out.stdout).ok()?;
     for line in s.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        // ... <ifname> ... inet <addr> ...
+        // skip loopback
         if let (Some(ifname), Some(addr_idx)) = (parts.get(1), parts.iter().position(|&p| p == "inet")) {
             if let Some(addr) = parts.get(addr_idx + 1) {
                 if !addr.starts_with("127.") {
@@ -556,6 +556,7 @@ fn local_ip() -> Option<String> {
     None
 }
 
+// signals
 use std::sync::atomic::{AtomicBool, Ordering};
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -565,7 +566,7 @@ extern "C" fn handle_sigint(_: i32) {
 
 fn install_sigint() {
     unsafe {
-        // minimal sigaction for SIGINT
+        // catch sigint/sigterm
         #[repr(C)]
         struct SigAction {
             sa_handler: usize,
@@ -579,13 +580,18 @@ fn install_sigint() {
         let mut act: SigAction = std::mem::zeroed();
         act.sa_handler = handle_sigint as *const () as usize;
         act.sa_flags = 0;
-        sigaction(2, &act, std::ptr::null_mut()); // SIGINT = 2
+        // 1 = SIGHUP, 2 = SIGINT, 15 = SIGTERM
+        sigaction(1, &act, std::ptr::null_mut());
+        sigaction(2, &act, std::ptr::null_mut());
+        sigaction(15, &act, std::ptr::null_mut());
     }
 }
 
-use std::os::raw::{c_int, c_short, c_uchar, c_uint, c_ulong};
+// term
+use std::os::raw::{c_int, c_short, c_uchar, c_uint, c_ulong, c_ushort};
 
 const STDIN_FD: c_int = 0;
+const STDOUT_FD: c_int = 1;
 const TCSANOW: c_int = 0;
 const ICANON: c_uint = 0o000_002;
 const ECHO: c_uint = 0o000_010;
@@ -635,8 +641,7 @@ impl TerminalGuard {
                     let mut term: Termios = std::mem::zeroed();
                     if tcgetattr(STDIN_FD, &mut term) == 0 {
                         let saved = term;
-                        // Disable canonical buffering and echo so Return exits immediately
-                        // without pushing a blank line. Keep ISIG enabled so Ctrl+C still works.
+                        // raw input, keep ISIG
                         term.c_lflag &= !(ICANON | ECHO);
                         term.c_cc[5] = 0; // VTIME
                         term.c_cc[6] = 0; // VMIN
@@ -666,12 +671,13 @@ impl Drop for TerminalGuard {
                 tcsetattr(STDIN_FD, TCSANOW, &orig);
             }
         }
-        // show cursor
+        // restore cursor
         print!("\x1b[?25h");
         let _ = io::stdout().flush();
     }
 }
 
+// wait for enter or timeout
 fn wait_for_enter_or_delay(delay: Duration, stdin_open: &mut bool) -> bool {
     let deadline = Instant::now() + delay;
     loop {
@@ -729,6 +735,330 @@ fn wait_for_enter_or_delay(delay: Duration, stdin_open: &mut bool) -> bool {
 }
 
 
+fn color_for(col: u8, mono: bool, forced: Option<(u8, u8, u8)>) -> (u8, u8, u8) {
+    if let Some((r, g, b)) = forced {
+        (r, g, b)
+    } else if mono {
+        (235, 80, 70)
+    } else if col == 0 {
+        (125, 228, 255)
+    } else {
+        (89, 160, 255)
+    }
+}
+
+fn push_truncated(out: &mut String, s: &str, max_cols: usize) {
+    let mut used = 0usize;
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            out.push(c);
+            if let Some(n) = it.next() {
+                out.push(n);
+                if n == '[' {
+                    for c2 in it.by_ref() {
+                        out.push(c2);
+                        if ('@'..='~').contains(&c2) {
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if used >= max_cols {
+            out.push_str("\x1b[0m");
+            return;
+        }
+        out.push(c);
+        used += 1;
+    }
+}
+
+fn draw_dock_frame(
+    canvas: &Canvas,
+    logo_w: usize,
+    band_h: usize,
+    band_top: usize,
+    rows: usize,
+    info: &[String],
+    cols: usize,
+    mono: bool,
+    forced_color: Option<(u8, u8, u8)>,
+) -> String {
+    let mut out = String::new();
+    let max_cols = cols.saturating_sub(1);
+    // sync output
+    out.push_str("\x1b[?2026h");
+    out.push_str("\x1b7"); // save cursor
+    // scroll region
+    out.push_str(&format!("\x1b[{};{}r", band_top + band_h, rows));
+    for y in 0..band_h {
+        out.push_str(&format!("\x1b[{};1H\x1b[2K", band_top + y));
+        let mut used = 0usize;
+        let row_start = y * canvas.w;
+        let mut cur_color: u8 = 255;
+        for x in 0..logo_w.min(canvas.w) {
+            if used >= max_cols {
+                break;
+            }
+            let ch = canvas.c[row_start + x];
+            if ch == ' ' {
+                if cur_color != 255 {
+                    out.push_str("\x1b[0m");
+                    cur_color = 255;
+                }
+                out.push(' ');
+            } else {
+                let col = canvas.color[row_start + x];
+                if col != cur_color {
+                    let (r, g, b) = color_for(col, mono, forced_color);
+                    out.push_str(&format!("\x1b[38;2;{};{};{}m", r, g, b));
+                    cur_color = col;
+                }
+                out.push(ch);
+            }
+            used += 1;
+        }
+        if cur_color != 255 {
+            out.push_str("\x1b[0m");
+        }
+        if y < info.len() {
+            let start = used + 3;
+            if start < max_cols {
+                for _ in used..start {
+                    out.push(' ');
+                }
+                push_truncated(&mut out, &info[y], max_cols - start);
+            }
+        }
+    }
+    out.push_str("\x1b8"); // restore cursor
+    out.push_str("\x1b[?2026l");
+    out
+}
+
+fn is_tty(fd: c_int) -> bool {
+    unsafe { isatty(fd) == 1 }
+}
+
+// true if we own the tty
+fn is_foreground() -> bool {
+    extern "C" {
+        fn tcgetpgrp(fd: c_int) -> c_int;
+        fn getpgrp() -> c_int;
+    }
+    if !is_tty(STDIN_FD) {
+        return false;
+    }
+    unsafe { tcgetpgrp(STDIN_FD) == getpgrp() }
+}
+
+fn term_size() -> (usize, usize) {
+    #[repr(C)]
+    struct Winsize {
+        ws_row: c_ushort,
+        ws_col: c_ushort,
+        ws_xpixel: c_ushort,
+        ws_ypixel: c_ushort,
+    }
+    extern "C" {
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    }
+    const TIOCGWINSZ: c_ulong = 0x5413;
+    let mut ws = Winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let ret = unsafe { ioctl(STDOUT_FD, TIOCGWINSZ, &mut ws as *mut Winsize) };
+    if ret == 0 && ws.ws_row > 0 && ws.ws_col > 0 {
+        (ws.ws_row as usize, ws.ws_col as usize)
+    } else {
+        (24, 80)
+    }
+}
+
+// spin engine (dock mode)
+fn run_dock(
+    tris: &[Tri],
+    info: &[String],
+    axis: char,
+    base_rx: f32,
+    base_ry: f32,
+    base_rz: f32,
+    mono: bool,
+    forced_color: Option<(u8, u8, u8)>,
+    frames: Option<usize>,
+    duration_secs: Option<f32>,
+) {
+    let band_top = 1usize;
+    let (mut rows, mut cols) = term_size();
+
+    let mut stdout = io::stdout();
+
+    // foreground = we own the keyboard
+    let interactive = is_foreground();
+    let duration = match duration_secs {
+        Some(s) if s > 0.0 => Some(Duration::from_secs_f32(s)),
+        Some(_) => None,                                   // 0 = spin until stopped
+        None if interactive => Some(Duration::from_secs(3)), // fastfetch feel: spin, then settle
+        None => None,
+    };
+    if !interactive {
+        // ignore job-control signals
+        ignore_job_signals();
+    }
+    let _term_guard = TerminalGuard::enter(interactive);
+    let mut stdin_open = true;
+    if interactive {
+        let _ = stdout.write_all(b"\x1b[?25l");
+        let _ = stdout.flush();
+    }
+
+    let (mut band_h, mut logo_w) = band_geometry(rows, cols);
+    let mut setup = String::new();
+    setup.push_str("\x1b[?2026h");
+    // reserve band rows
+    for _ in 0..band_h {
+        setup.push('\n');
+    }
+    // save shell line
+    setup.push_str("\x1b7");
+    for y in 0..band_h {
+        setup.push_str(&format!("\x1b[{};1H\x1b[2K", band_top + y));
+    }
+    setup.push_str(&format!("\x1b[{};{}r", band_top + band_h, rows));
+    if interactive {
+        // park cursor below art
+        setup.push_str(&format!("\x1b[{};1H", band_top + band_h));
+    } else {
+        setup.push_str("\x1b8");
+    }
+    setup.push_str("\x1b[?2026l");
+    let _ = stdout.write_all(setup.as_bytes());
+    let _ = stdout.flush();
+    if !interactive {
+        // redraw shell prompt
+        kick_shell_redraw();
+    }
+
+    let start = Instant::now();
+    let mut frame: usize = 0;
+    let frame_delay = Duration::from_millis(80);
+    loop {
+        if !RUNNING.load(Ordering::Relaxed) {
+            break;
+        }
+        let (r, c) = term_size();
+        if r != rows || c != cols {
+            // resize
+            rows = r;
+            cols = c;
+            let (bh, lw) = band_geometry(rows, cols);
+            band_h = bh;
+            logo_w = lw;
+            let mut re = String::new();
+            re.push_str("\x1b7\x1b[r");
+            for y in 0..band_h {
+                re.push_str(&format!("\x1b[{};1H\x1b[2K", band_top + y));
+            }
+            re.push_str(&format!("\x1b[{};{}r", band_top + band_h, rows));
+            re.push_str("\x1b8");
+            let _ = stdout.write_all(re.as_bytes());
+            let _ = stdout.flush();
+        }
+        let t = start.elapsed().as_secs_f32();
+        let angle = t * 1.8;
+        let canvas = render(
+            tris, angle, logo_w, band_h, axis, base_rx, base_ry, base_rz, mono, forced_color,
+        );
+        let out = draw_dock_frame(
+            &canvas,
+            logo_w,
+            band_h,
+            band_top,
+            rows,
+            info,
+            cols,
+            mono,
+            forced_color,
+        );
+        if stdout.write_all(out.as_bytes()).is_err() || stdout.flush().is_err() {
+            break;
+        }
+        frame += 1;
+        if let Some(n) = frames {
+            if frame >= n {
+                break;
+            }
+        }
+        if let Some(d) = duration {
+            if start.elapsed() >= d {
+                break;
+            }
+        }
+        if interactive {
+            if wait_for_enter_or_delay(frame_delay, &mut stdin_open) {
+                break;
+            }
+        } else {
+            thread::sleep(frame_delay);
+        }
+    }
+
+    // keep last frame
+    let mut cleanup = String::new();
+    cleanup.push_str("\x1b[?2026h");
+    cleanup.push_str("\x1b[r");
+    if interactive {
+        cleanup.push_str(&format!("\x1b[{};1H", band_top + band_h.min(rows.saturating_sub(1))));
+        cleanup.push_str("\x1b[?25h");
+    } else {
+        cleanup.push_str("\x1b8");
+    }
+    cleanup.push_str("\x1b[?2026l");
+    let _ = stdout.write_all(cleanup.as_bytes());
+    let _ = stdout.flush();
+}
+
+fn kick_shell_redraw() {
+    extern "C" {
+        fn getppid() -> c_int;
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+    // SIGWINCH 28: shell redraws prompt
+    unsafe {
+        kill(getppid(), 28);
+    }
+}
+
+fn ignore_job_signals() {
+    unsafe {
+        #[repr(C)]
+        struct SigAction {
+            sa_handler: usize,
+            sa_mask: [u64; 16],
+            sa_flags: i32,
+            sa_restorer: usize,
+        }
+        extern "C" {
+            fn sigaction(signum: i32, act: *const SigAction, oldact: *mut SigAction) -> i32;
+        }
+        let mut act: SigAction = std::mem::zeroed();
+        act.sa_handler = 1; // SIG_IGN
+        sigaction(21, &act, std::ptr::null_mut()); // SIGTTOU
+        sigaction(22, &act, std::ptr::null_mut()); // SIGTTIN
+    }
+}
+
+fn band_geometry(rows: usize, cols: usize) -> (usize, usize) {
+    let band_h = 19usize.min(rows.saturating_sub(4)).max(3);
+    let logo_w = 47usize.min(cols.saturating_sub(2)).max(8);
+    (band_h, logo_w)
+}
+
 fn print_help() {
     println!("nfetch - fastfetch-like info with a spinning 3D logo (from STL)");
     println!();
@@ -746,9 +1076,15 @@ fn print_help() {
     println!("  --rz <deg>        Initial rotation around Z (degrees)");
     println!("  --mono            Single color (no NixOS two-tone split)");
     println!("  --color <name>    Color: cyan, blue, red, green, white, yellow, magenta");
+    println!("  --duration <sec>  How long the logo spins, then it stays as normal output");
+    println!("                    (default 3 in the foreground; 0 = spin until stopped)");
+    println!("  --fullscreen      Old mode: draw over the whole block, no shell prompt below");
     println!();
     println!("Notes:");
-    println!("  - Press Return/Enter (or Ctrl+C) to exit while animating.");
+    println!("  - The art is pinned in the top rows. The shell keeps its own area below it.");
+    println!("  - Enter or Ctrl+C stops the spin early; the last frame stays on screen and the");
+    println!("    shell prompt appears under it, and scrolls up with the next output like fastfetch.");
+    println!("  - `nfetch --duration 0 &` spins while you type; `nfetch --duration 0` stops on Enter.");
     println!("  - Info is taken from `fastfetch --logo none --pipe false` when available.");
     println!("  - The bundled nixos_logo.stl is embedded in the binary.");
 }
@@ -789,17 +1125,16 @@ fn main() {
     let forced_color = args.iter().position(|a| a == "--color").and_then(|i| args.get(i+1)).map(|s| parse_color(s));
 
     let mut mono = mono_flag;
-    // also allow override via path arg
+    // model path overrides embedded logo
     let mut tris = if let Some(path) = args.iter().skip(1).find(|a| a.ends_with(".stl")) {
         let is_nixos = path.to_lowercase().contains("nixos");
-        mono = mono_flag || !is_nixos; // external non-nixos models default to mono color
-        // Keep level by default; user can adjust with --rx/--ry/--rz.
+        mono = mono_flag || !is_nixos; // non-nixos models default to mono
         match load_stl(path, is_nixos && !mono_flag) {
             Ok(t) => t,
             Err(e) => { eprintln!("Failed to load {path}: {e}"); std::process::exit(1); }
         }
     } else {
-        // Embed the STL so the binary works standalone.
+        // embedded logo
         static EMBEDDED: &[u8] = include_bytes!("../nixos_logo.stl");
         load_stl_from_bytes(EMBEDDED, !mono_flag).unwrap_or_else(|e| {
             eprintln!("Failed to load embedded STL: {e}");
@@ -807,18 +1142,41 @@ fn main() {
         })
     };
 
-    // Default: horizontal spin (looks horizontal, not vertical tumbling).
-    // Use --axis-x for rotation around the X (horizontal) axis / vertical tumbling.
+    // default: spin y
     let axis = if args.iter().any(|a| a == "--axis-x") { 'x' } else { 'y' };
 
     let info = gather_info();
 
-    // Logo canvas size chosen to match fastfetch proportions (~47 wide x 19 tall)
+    // fastfetch-ish size
     let logo_w: usize = 47;
     let logo_h: usize = 19;
 
     let mut stdout = io::stdout();
     install_sigint();
+
+    // default: pinned top band
+    let fullscreen = args.iter().any(|a| a == "--fullscreen");
+    let duration_secs = args
+        .iter()
+        .position(|a| a == "--duration")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse::<f32>().ok());
+    if !once && !fullscreen && is_tty(STDOUT_FD) {
+        run_dock(
+            &tris,
+            &info,
+            axis,
+            base_rx,
+            base_ry,
+            base_rz,
+            mono,
+            forced_color,
+            frames,
+            duration_secs,
+        );
+        return;
+    }
+
     let _term_guard = TerminalGuard::enter(!once);
     // hide cursor
     print!("\x1b[?25l");
@@ -838,12 +1196,12 @@ fn main() {
         let canvas = render(&tris, angle, logo_w, logo_h, axis, base_rx, base_ry, base_rz, mono, forced_color);
 
         let mut out = String::new();
-        // move cursor to top-left of block (except first frame)
+        // move cursor to top
         if frame > 0 {
             out.push_str(&format!("\x1b[{}A", total_h));
         }
         for i in 0..total_h {
-            // carriage return + clear line
+            // clear line
             out.push_str("\r\x1b[2K");
             // logo column
             if i < logo_h {
@@ -860,11 +1218,11 @@ fn main() {
                         out.push(' ');
                     } else {
                         if col != cur_color {
-                            // 0 = turquoise, 1 = light blue (truecolor, NixOS-like) by default.
+                            // default truecolor
                             let (r,g,b) = if let Some((r,g,b)) = forced_color {
                                 (r,g,b)
                             } else if mono {
-                                (235, 80, 70) // default mono red (good for FreeBSD)
+                                (235, 80, 70) // mono red
                             } else if col == 0 {
                                 (125, 228, 255)
                             } else {

@@ -77,6 +77,8 @@ The file `showcase.mp4` in the project root demonstrates the default NixOS logo 
 | `--ry DEG`     | Initial rotation around Y in degrees |
 | `--rz DEG`     | Initial rotation around Z in degrees |
 | `--mono`       | Use a single colour instead of the two‑tone NixOS scheme |
+| `--duration SEC` | Seconds to spin; `0` = spin until stopped (default 3 in the foreground) |
+| `--fullscreen` | Old mode: draw over the whole block, no shell prompt below |
 | `--color NAME` | Force a specific colour (cyan, blue, red, green, yellow, magenta, white, orange) |
 | `path/to/logo.stl` | Use a custom STL file instead of the embedded NixOS logo |
 
@@ -93,6 +95,49 @@ nfetch --once --rx 30
 ```
 
 ---
+
+## Default animation mode: the art is pinned above the prompt
+
+Like a normal fetch, the output appears at the prompt and stays. Unlike a normal fetch,
+it spins for a moment first.
+
+```sh
+nfetch                  # spin 3 s, then settle
+nfetch --duration 10    # spin 10 s
+nfetch --duration 0     # spin until Enter or Ctrl+C
+```
+
+When it ends, the last frame stays on screen as ordinary output — it is not erased — and
+the shell prompt appears directly below it. From then on the art scrolls up with the rest
+of your output, like any other command output.
+
+To keep it spinning while you type commands, start it in the background:
+
+```sh
+nfetch --duration 0 &
+```
+
+The shell prompt works under the art. Stop it with `kill %1`; the art stays on screen.
+
+How it works (the same idea as `animfetch --pin` and `xfetch` daemon mode):
+
+* The programme sets a terminal scroll region (DECSTBM) below the band of `band_h` rows,
+  so shell output scrolls only in the free area under the art.
+* Every frame is one write: synchronized output, cursor save, re‑assert the scroll region,
+  paint the rows with absolute cursor moves, cursor restore. The shell cursor is never
+  disturbed, so typed input is safe.
+* In the foreground the cursor is parked on the first free row under the art; on exit the
+  scroll region is dropped and the cursor is left there for the shell prompt.
+* In the background the terminal is not reconfigured at all (no raw mode, no stdin reads),
+  and `SIGTTIN`/`SIGTTOU` are ignored so the job cannot be stopped by the kernel.
+* `SIGWINCH` (resize) is handled: the geometry is recomputed and the region re‑applied.
+
+Limits:
+
+* The top `band_h` rows are used by the art, so the lines that were there are cleared.
+* Full‑screen programmes (pagers, editors, `tui` tools) redraw over the art; it comes back
+  when they exit.
+* `--once`, `--fullscreen` and pipes still use the plain full‑frame output.
 
 ## Build options
 

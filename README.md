@@ -23,7 +23,7 @@ nix run .
 To install the binary into your user profile:
 
 ```sh
-nix profile install github:beforov/nfetch
+nix profile install github:before-sys/nfetch
 ```
 
 After installation `nfetch` is available anywhere on the system.
@@ -83,7 +83,7 @@ The file `showcase.mp4` in the project root demonstrates the default NixOS logo 
 Example: run the FreeBSD logo with a red mono colour and a –15° tilt:
 
 ```sh
-nfetch --once --mono --color red --rx -15 /home/beforov/Downloads/Telegram\ Desktop/freebsd_logo.stl
+nfetch --once --mono --color red --rx -15 /home/before-sys/Downloads/Telegram\ Desktop/freebsd_logo.stl
 ```
 
 Example: show the default NixOS logo with a 30° Y‑axis tilt:
@@ -111,7 +111,7 @@ nix run . -- --once
 
 ---
 
-Copyright (c) 2026 beforov
+Copyright (c) 2026 before-sys
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

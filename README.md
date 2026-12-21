@@ -4,7 +4,7 @@ A small Rust program that displays a spinning 3D logo (STL) alongside system inf
 
 The logo is rendered using a software rasteriser. The programme can rotate the model around the X or Y axis, colour it in a two‑tone NixOS scheme or a single colour, and auto‑scale so the top and bottom tips are always visible.
 
-The binary embeds `nixos_logo.stl`, so it works out of the box. A custom `.stl` path can be given on the command line.
+The binary embeds the logos in `logos/` and picks the one for your distro from `/etc/os-release` (CachyOS, Arch, Fedora, Kali, NixOS, openSUSE/SUSE, Void). Each logo uses its brand colour. Rotating a model that lies flat on the floor is handled automatically. A custom `.stl` path can be given on the command line.
 
 ---
 
@@ -61,7 +61,7 @@ If `fastfetch` is not available a small fallback is used, but the info column wi
 
 ## Showcase video
 
-The file `showcase.mp4` in the project root demonstrates the default NixOS logo spinning with the two‑tone colour scheme and the system‑information column. It was recorded with the default `--axis-y` (horizontal spin) and no extra rotation flags.
+The file `showcase.mp4` in the project root demonstrates the NixOS logo spinning with the two‑tone colour scheme and the system‑information column. It was recorded with the default `--axis-y` (horizontal spin) and no extra rotation flags.
 
 ---
 

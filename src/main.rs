@@ -94,13 +94,154 @@ fn auto_orient(tris: &mut [Tri]) {
     let sx = (max.x-min.x).abs();
     let sy = (max.y-min.y).abs();
     let sz = (max.z-min.z).abs();
-    // flat model -> stand up
-    if sz < sx * 0.6 && sz < sy * 0.6 {
+    let pi2 = std::f32::consts::FRAC_PI_2;
+    // A plate lying on the floor (thin in Y) stands up by 90 degrees around X.
+    // A plate thin in X turns 90 degrees around Y to face the viewer.
+    // A plate thin in Z already faces the viewer (XY plane).
+    if sy < sx * 0.6 && sy < sz * 0.6 {
         for t in tris.iter_mut() {
-            for v in t.v.iter_mut() { *v = v.rot_x(-std::f32::consts::FRAC_PI_2); }
-            t.n = t.n.rot_x(-std::f32::consts::FRAC_PI_2);
+            for v in t.v.iter_mut() { *v = v.rot_x(pi2); }
+            t.n = t.n.rot_x(pi2);
+        }
+    } else if sx < sy * 0.6 && sx < sz * 0.6 {
+        for t in tris.iter_mut() {
+            for v in t.v.iter_mut() { *v = v.rot_y(pi2); }
+            t.n = t.n.rot_y(pi2);
         }
     }
+}
+
+// embedded distro logos with brand colours
+struct Logo {
+    id: &'static str,
+    aliases: &'static [&'static str],
+    data: &'static [u8],
+    palette: &'static [(u8, u8, u8)],
+    twotone: bool,
+}
+
+static LOGOS: &[Logo] = &[
+    Logo {
+        id: "cachyos",
+        aliases: &["cachy"],
+        data: include_bytes!("../logos/cachy_os.stl"),
+        palette: &[(0, 180, 216)],
+        twotone: false,
+    },
+    Logo {
+        id: "arch",
+        aliases: &["archlinux", "manjaro", "endeavouros", "garuda"],
+        data: include_bytes!("../logos/arch.stl"),
+        palette: &[(23, 147, 209)],
+        twotone: false,
+    },
+    Logo {
+        id: "fedora",
+        aliases: &[],
+        data: include_bytes!("../logos/fedora.stl"),
+        palette: &[(81, 162, 218)],
+        twotone: false,
+    },
+    Logo {
+        id: "kali",
+        aliases: &[],
+        data: include_bytes!("../logos/kali.stl"),
+        palette: &[(54, 123, 240)],
+        twotone: false,
+    },
+    Logo {
+        id: "nixos",
+        aliases: &["nix"],
+        data: include_bytes!("../logos/nixos_logo.stl"),
+        palette: &[(82, 119, 195), (126, 107, 210)],
+        twotone: true,
+    },
+    Logo {
+        id: "suse",
+        aliases: &["opensuse", "sles", "suse_or_opensuse"],
+        data: include_bytes!("../logos/suse_or_opensuse.stl"),
+        palette: &[(115, 186, 37)],
+        twotone: false,
+    },
+    Logo {
+        id: "void",
+        aliases: &[],
+        data: include_bytes!("../logos/void.stl"),
+        palette: &[(71, 128, 97)],
+        twotone: false,
+    },
+];
+
+fn find_logo_by_key(key: &str) -> Option<&'static Logo> {
+    let key = key.to_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    for logo in LOGOS {
+        if logo.id == key || logo.aliases.iter().any(|a| *a == key) {
+            return Some(logo);
+        }
+    }
+    for logo in LOGOS {
+        if key.contains(logo.id) || logo.aliases.iter().any(|a| key.contains(a)) {
+            return Some(logo);
+        }
+    }
+    None
+}
+
+// parse /etc/os-release into key/value pairs
+fn os_release_pairs() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(content) = read_to_string("/etc/os-release") else {
+        return out;
+    };
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            out.push((k.trim().to_string(), v));
+        }
+    }
+    out
+}
+
+// pick the logo for the current distro from /etc/os-release
+fn detect_logo() -> &'static Logo {
+    let pairs = os_release_pairs();
+    let get = |k: &str| -> Option<String> {
+        pairs
+            .iter()
+            .find(|(pk, _)| pk == k)
+            .map(|(_, v)| v.clone())
+    };
+    // 1. exact ID
+    if let Some(id) = get("ID") {
+        if let Some(logo) = find_logo_by_key(&id) {
+            return logo;
+        }
+    }
+    // 2. ID_LIKE (parent distro, e.g. cachyos -> arch)
+    if let Some(like) = get("ID_LIKE") {
+        for token in like.split_whitespace() {
+            if let Some(logo) = find_logo_by_key(token) {
+                return logo;
+            }
+        }
+    }
+    // 3. names
+    for key in ["NAME", "PRETTY_NAME", "VARIANT_ID"] {
+        if let Some(v) = get(key) {
+            if let Some(logo) = find_logo_by_key(&v) {
+                return logo;
+            }
+        }
+    }
+    // fallback: generic Linux logo
+    &LOGOS[1]
 }
 
 // stl loader
@@ -234,8 +375,11 @@ fn shade_char(intensity: f32) -> char {
     PALETTE[i]
 }
 
-// raster
-fn render(tris: &[Tri], angle: f32, w: usize, h: usize, axis: char, base_rx: f32, base_ry: f32, base_rz: f32, mono: bool, forced_color: Option<(u8,u8,u8)>) -> Canvas {
+// raster with 2x2 supersampling for sharper, smoother edges
+fn render(tris: &[Tri], angle: f32, w: usize, h: usize, axis: char, base_rx: f32, base_ry: f32, base_rz: f32) -> Canvas {
+    const SS: usize = 2;
+    let w2 = w * SS;
+    let h2 = h * SS;
     let mut canvas = Canvas::new(w, h);
     let light = V3::new(-0.45, 0.35, 0.85).norm();
     let ambient = 0.22f32;
@@ -265,19 +409,24 @@ fn render(tris: &[Tri], angle: f32, w: usize, h: usize, axis: char, base_rx: f32
 
     let spanx = (maxx - minx).max(1e-6);
     let spany = (maxy - miny).max(1e-6);
-    // cell aspect ~1:2
-    let usable_w = (w as f32 - 2.0).max(1.0);
-    let usable_h = (h as f32 - 2.0).max(1.0);
-    let mut sx = usable_w / spanx;
-    let mut sy = usable_h / spany;
-    let scale = sx.min(sy * 2.0);
-    sx = scale;
-    sy = scale * 0.5;
+    // cell aspect ~1:2 (subcell keeps the same aspect ratio)
+    let usable_w = (w2 as f32 - 2.0 * SS as f32).max(1.0);
+    let usable_h = (h2 as f32 - 2.0 * SS as f32).max(1.0);
+    let sx0 = usable_w / spanx;
+    let sy0 = usable_h / spany;
+    let scale = sx0.min(sy0 * 2.0);
+    let sx = scale;
+    let sy = scale * 0.5;
 
-    let cx = (w as f32) * 0.5;
-    let cy = (h as f32) * 0.5;
+    let cx = (w2 as f32) * 0.5;
+    let cy = (h2 as f32) * 0.5;
     let midx = (minx + maxx) * 0.5;
     let midy = (miny + maxy) * 0.5;
+
+    let neg = f32::NEG_INFINITY;
+    let mut zbuf = vec![neg; w2 * h2];
+    let mut shade = vec![0f32; w2 * h2];
+    let mut colbuf = vec![0u8; w2 * h2];
 
     for (ti, t) in tris.iter().enumerate() {
         let rv = rotated[ti];
@@ -288,7 +437,6 @@ fn render(tris: &[Tri], angle: f32, w: usize, h: usize, axis: char, base_rx: f32
         if facing < 0.0 {
             intensity = ambient * 0.55 + (1.0 - ambient) * 0.20 * n.scale(-1.0).dot(light).max(0.0);
         }
-        let ch = shade_char(intensity);
 
         let mut p2 = [(0.0f32, 0.0f32); 3];
         let mut zvals = [0.0f32; 3];
@@ -302,25 +450,60 @@ fn render(tris: &[Tri], angle: f32, w: usize, h: usize, axis: char, base_rx: f32
         let min_y = p2[0].1.min(p2[1].1).min(p2[2].1).floor() as i32;
         let max_y = p2[0].1.max(p2[1].1).max(p2[2].1).ceil() as i32;
         let area = edge(p2[0], p2[1], p2[2]);
-        if area.abs() < 1e-4 {
+        if area.abs() < 1e-6 {
             continue;
         }
-        for y in min_y.max(0)..=max_y.min((h as i32) - 1) {
-            for x in min_x.max(0)..=max_x.min((w as i32) - 1) {
+        let inv = 1.0 / area;
+        for y in min_y.max(0)..=max_y.min((h2 as i32) - 1) {
+            for x in min_x.max(0)..=max_x.min((w2 as i32) - 1) {
                 let p = (x as f32 + 0.5, y as f32 + 0.5);
                 let w0 = edge(p2[1], p2[2], p);
                 let w1 = edge(p2[2], p2[0], p);
-                let w2 = edge(p2[0], p2[1], p);
-                if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 && area > 0.0)
-                    || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0 && area < 0.0)
+                let w2e = edge(p2[0], p2[1], p);
+                if (w0 >= 0.0 && w1 >= 0.0 && w2e >= 0.0 && area > 0.0)
+                    || (w0 <= 0.0 && w1 <= 0.0 && w2e <= 0.0 && area < 0.0)
                 {
-                    let inv = 1.0 / area;
                     let l0 = w0 * inv;
                     let l1 = w1 * inv;
-                    let l2 = w2 * inv;
+                    let l2 = w2e * inv;
                     let z = l0 * zvals[0] + l1 * zvals[1] + l2 * zvals[2];
-                    canvas.set(x, y, z, ch, t.color);
+                    let idx = (y as usize) * w2 + x as usize;
+                    if z > zbuf[idx] {
+                        zbuf[idx] = z;
+                        shade[idx] = intensity;
+                        colbuf[idx] = t.color;
+                    }
                 }
+            }
+        }
+    }
+
+    // downsample 2x2 subcells into one character cell
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = 0f32;
+            let mut count = 0usize;
+            let mut best_z = neg;
+            let mut best_col = 0u8;
+            for dy in 0..SS {
+                for dx in 0..SS {
+                    let idx = (y * SS + dy) * w2 + (x * SS + dx);
+                    if zbuf[idx] > neg {
+                        sum += shade[idx];
+                        count += 1;
+                        if zbuf[idx] > best_z {
+                            best_z = zbuf[idx];
+                            best_col = colbuf[idx];
+                        }
+                    }
+                }
+            }
+            if count > 0 {
+                let avg = sum / count as f32;
+                let out_idx = y * w + x;
+                canvas.z[out_idx] = best_z;
+                canvas.c[out_idx] = shade_char(avg);
+                canvas.color[out_idx] = best_col;
             }
         }
     }
@@ -735,15 +918,13 @@ fn wait_for_enter_or_delay(delay: Duration, stdin_open: &mut bool) -> bool {
 }
 
 
-fn color_for(col: u8, mono: bool, forced: Option<(u8, u8, u8)>) -> (u8, u8, u8) {
+fn color_for(col: u8, palette: &[(u8, u8, u8)], mono: bool, forced: Option<(u8, u8, u8)>) -> (u8, u8, u8) {
     if let Some((r, g, b)) = forced {
         (r, g, b)
-    } else if mono {
-        (235, 80, 70)
-    } else if col == 0 {
-        (125, 228, 255)
+    } else if mono || palette.len() < 2 {
+        palette.first().copied().unwrap_or((235, 80, 70))
     } else {
-        (89, 160, 255)
+        palette[(col as usize) % palette.len()]
     }
 }
 
@@ -783,6 +964,7 @@ fn draw_dock_frame(
     rows: usize,
     info: &[String],
     cols: usize,
+    palette: &[(u8, u8, u8)],
     mono: bool,
     forced_color: Option<(u8, u8, u8)>,
 ) -> String {
@@ -812,7 +994,7 @@ fn draw_dock_frame(
             } else {
                 let col = canvas.color[row_start + x];
                 if col != cur_color {
-                    let (r, g, b) = color_for(col, mono, forced_color);
+                    let (r, g, b) = color_for(col, palette, mono, forced_color);
                     out.push_str(&format!("\x1b[38;2;{};{};{}m", r, g, b));
                     cur_color = col;
                 }
@@ -888,6 +1070,7 @@ fn run_dock(
     base_rx: f32,
     base_ry: f32,
     base_rz: f32,
+    palette: &[(u8, u8, u8)],
     mono: bool,
     forced_color: Option<(u8, u8, u8)>,
     frames: Option<usize>,
@@ -972,7 +1155,7 @@ fn run_dock(
         let t = start.elapsed().as_secs_f32();
         let angle = t * 1.8;
         let canvas = render(
-            tris, angle, logo_w, band_h, axis, base_rx, base_ry, base_rz, mono, forced_color,
+            tris, angle, logo_w, band_h, axis, base_rx, base_ry, base_rz,
         );
         let out = draw_dock_frame(
             &canvas,
@@ -982,6 +1165,7 @@ fn run_dock(
             rows,
             info,
             cols,
+            palette,
             mono,
             forced_color,
         );
@@ -1054,8 +1238,8 @@ fn ignore_job_signals() {
 }
 
 fn band_geometry(rows: usize, cols: usize) -> (usize, usize) {
-    let band_h = 19usize.min(rows.saturating_sub(4)).max(3);
-    let logo_w = 47usize.min(cols.saturating_sub(2)).max(8);
+    let band_h = 22usize.min(rows.saturating_sub(4)).max(3);
+    let logo_w = 56usize.min(cols.saturating_sub(2)).max(8);
     (band_h, logo_w)
 }
 
@@ -1074,7 +1258,7 @@ fn print_help() {
     println!("  --rx <deg>        Initial rotation around X (degrees)");
     println!("  --ry <deg>        Initial rotation around Y (degrees)");
     println!("  --rz <deg>        Initial rotation around Z (degrees)");
-    println!("  --mono            Single color (no NixOS two-tone split)");
+    println!("  --mono            Single color (no two-tone split)");
     println!("  --color <name>    Color: cyan, blue, red, green, white, yellow, magenta");
     println!("  --duration <sec>  How long the logo spins, then it stays as normal output");
     println!("                    (default 3 in the foreground; 0 = spin until stopped)");
@@ -1086,7 +1270,8 @@ fn print_help() {
     println!("    shell prompt appears under it, and scrolls up with the next output like fastfetch.");
     println!("  - `nfetch --duration 0 &` spins while you type; `nfetch --duration 0` stops on Enter.");
     println!("  - Info is taken from `fastfetch --logo none --pipe false` when available.");
-    println!("  - The bundled nixos_logo.stl is embedded in the binary.");
+    println!("  - The distro logo is chosen from /etc/os-release (logos/*.stl embedded).");
+    println!("  - Each logo uses its brand color; flat models are stood up by 90 degrees by default.");
 }
 
 fn parse_f32_arg(args: &[String], name: &str) -> f32 {
@@ -1118,29 +1303,34 @@ fn main() {
     }
     let once = args.iter().any(|a| a == "--once" || a == "-1");
     let frames: Option<usize> = args.iter().position(|a| a == "--frames").and_then(|i| args.get(i+1)).and_then(|s| s.parse().ok());
-    let mut base_rx = parse_f32_arg(&args, "--rx").to_radians();
+    let base_rx = parse_f32_arg(&args, "--rx").to_radians();
     let base_ry = parse_f32_arg(&args, "--ry").to_radians();
     let base_rz = parse_f32_arg(&args, "--rz").to_radians();
-    let mono_flag = args.iter().any(|a| a == "--mono");
+    let mono = args.iter().any(|a| a == "--mono");
     let forced_color = args.iter().position(|a| a == "--color").and_then(|i| args.get(i+1)).map(|s| parse_color(s));
 
-    let mut mono = mono_flag;
-    // model path overrides embedded logo
-    let mut tris = if let Some(path) = args.iter().skip(1).find(|a| a.ends_with(".stl")) {
-        let is_nixos = path.to_lowercase().contains("nixos");
-        mono = mono_flag || !is_nixos; // non-nixos models default to mono
-        match load_stl(path, is_nixos && !mono_flag) {
+    // model path overrides the distro logo; palette follows the logo name
+    let default_palette: &[(u8, u8, u8)] = &[(235, 80, 70)];
+    let mut path_logo: Option<&'static Logo> = None;
+    let tris = if let Some(path) = args.iter().skip(1).find(|a| !a.starts_with("--") && a.ends_with(".stl")) {
+        let lower = path.to_lowercase();
+        let stem = lower.rsplit('/').next().unwrap_or(&lower).trim_end_matches(".stl");
+        path_logo = find_logo_by_key(stem);
+        let twotone = path_logo.map(|l| l.twotone).unwrap_or(false) && !mono;
+        match load_stl(path, twotone) {
             Ok(t) => t,
             Err(e) => { eprintln!("Failed to load {path}: {e}"); std::process::exit(1); }
         }
     } else {
-        // embedded logo
-        static EMBEDDED: &[u8] = include_bytes!("../nixos_logo.stl");
-        load_stl_from_bytes(EMBEDDED, !mono_flag).unwrap_or_else(|e| {
-            eprintln!("Failed to load embedded STL: {e}");
+        // logo selected from /etc/os-release
+        let logo = detect_logo();
+        path_logo = Some(logo);
+        load_stl_from_bytes(logo.data, logo.twotone && !mono).unwrap_or_else(|e| {
+            eprintln!("Failed to load embedded STL for {}: {e}", logo.id);
             std::process::exit(1);
         })
     };
+    let palette: &[(u8, u8, u8)] = path_logo.map(|l| l.palette).unwrap_or(default_palette);
 
     // default: spin y
     let axis = if args.iter().any(|a| a == "--axis-x") { 'x' } else { 'y' };
@@ -1148,8 +1338,8 @@ fn main() {
     let info = gather_info();
 
     // fastfetch-ish size
-    let logo_w: usize = 47;
-    let logo_h: usize = 19;
+    let logo_w: usize = 56;
+    let logo_h: usize = 22;
 
     let mut stdout = io::stdout();
     install_sigint();
@@ -1169,6 +1359,7 @@ fn main() {
             base_rx,
             base_ry,
             base_rz,
+            palette,
             mono,
             forced_color,
             frames,
@@ -1193,7 +1384,7 @@ fn main() {
         if let Some(n) = frames { if frame >= n { break; } }
         let t = start.elapsed().as_secs_f32();
         let angle = t * 1.8; // radians/sec
-        let canvas = render(&tris, angle, logo_w, logo_h, axis, base_rx, base_ry, base_rz, mono, forced_color);
+        let canvas = render(&tris, angle, logo_w, logo_h, axis, base_rx, base_ry, base_rz);
 
         let mut out = String::new();
         // move cursor to top
@@ -1219,15 +1410,7 @@ fn main() {
                     } else {
                         if col != cur_color {
                             // default truecolor
-                            let (r,g,b) = if let Some((r,g,b)) = forced_color {
-                                (r,g,b)
-                            } else if mono {
-                                (235, 80, 70) // mono red
-                            } else if col == 0 {
-                                (125, 228, 255)
-                            } else {
-                                (89, 160, 255)
-                            };
+                            let (r,g,b) = color_for(col, palette, mono, forced_color);
                             out.push_str(&format!("\x1b[38;2;{};{};{}m", r, g, b));
                             cur_color = col;
                         }
